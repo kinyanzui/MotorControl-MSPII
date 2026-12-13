@@ -2,7 +2,6 @@
 
 **EMT 3202 Mechatronic Systems Programming II** | Proteus 8.16 simulation + AVR C firmware
 
-Author / Reg. No.: _(fill in)_
 
 Two ATmega32 microcontrollers talk over I2C. **MCU1** (master) has a keypad and an LCD, and the user picks a mode and a target. **MCU2** (slave) drives an encoded DC motor through an L293D and closes a PID loop on speed or position.
 
@@ -19,6 +18,7 @@ Two ATmega32 microcontrollers talk over I2C. **MCU1** (master) has a keypad and 
 | MCU2 LCD shows mode, setting, current value | `M-Speed->120 RPM` / `Cur: 118 RPM`, `M-Pos->5 REV` / `Cur: 3.4 REV` |
 | Emergency key `X` stops MCU2, latches, reset-only recovery | frame `CMD_EMERGENCY`, motor cut inside the TWI interrupt, latched in `g_estop` |
 | Extra: PD/PID | PID on speed **and** on position, derivative-on-measurement, conditional-integration anti-windup |
+| Extra: error handling | I2C timeouts on the master, and the TWI error code is shown on LCD1 when a send fails |
 
 Position mode is **relative**: the number entered is how many more revolutions to turn from the current position.
 
@@ -27,7 +27,7 @@ Position mode is **relative**: the number entered is how many more revolutions t
 ## 2. Project layout
 
 ```
-Project/
+Project v2 Motor Control/
 ├── Common/protocol.h        shared address + command codes (one source of truth)
 ├── Master/                  MCU1 firmware
 │   ├── include/  handler.h i2c.h keypad.h lcd.h
@@ -35,10 +35,12 @@ Project/
 ├── Slave/                   MCU2 firmware
 │   ├── include/  display.h i2c.h lcd.h motor.h pid.h pwm.h
 │   └── src/      slave.c display.c i2c.c lcd.c motor.c pid.c pwm.c
-├── build/                   master.hex, slave.hex
-├── proteus/                 Motor Control.pdsprj
+├── build/                   master.hex, slave.hex (generated, not tracked in git)
+├── proteus/                 Motor Controlv2.pdsprj
 └── Makefile
 ```
+
+`build/` is git-ignored, so after cloning run `make` before opening the Proteus project.
 
 ---
 
@@ -59,6 +61,10 @@ Compiler flags: `-mmcu=atmega32 -DF_CPU=8000000UL -Os -Wall -Wextra`. The build 
 ## 4. Proteus setup
 
 **Parts:** 2x `ATMEGA32`, 2x `LM016L`, `KEYPAD-SMALLCALC`, `MM74C922`, `L293D`, `MOTOR-ENCODER`, `BATTERY` (12 V), 2x `BUTTON`, 2x `RES` 10k (reset), 2x `RES` 4.7k (I2C pull-ups), `CAP` 10uF, `CAP` 1uF.
+
+> **Terminal type matters.** Named nets (`SCL`, `SDA`, `Channel_A`, `IN1`, ...) must be placed with **DEFAULT** terminals. `TESTPOINT` terminals are probe markers: same-name testpoints do **not** join into one net, so the circuit looks connected but isn't. Check with Design Explorer: every named terminal should not be typed `TESTPOINT`.
+>
+> Power: use a POWER terminal named `VCC` and the GROUND terminal. Motor supply is the `BATTERY` on net `MOTOR_VS`.
 
 **MCU properties (both ATmega32):**
 
@@ -202,14 +208,18 @@ int main(void)
 }
 ```
 
-Sending a frame (with timeouts, so a missing slave can never hang the master):
+Sending a frame. The I2C driver has timeouts, so a missing slave can never hang the master, and on failure the TWI status is kept in `i2cError`:
 
 ```c
+#include <avr/io.h>
+#include <util/twi.h>
 #include "handler.h"
 #include "i2c.h"
 #include "protocol.h"
 
 #define SLAVE_W (SLAVE_ADDR << 1)
+
+uint8_t i2cError;    /* TWI status of the last failure, 255 = timed out */
 
 /* One 3-byte frame: command, value low byte, value high byte. */
 uint8_t sendSlave(uint8_t command, int16_t data)
@@ -220,6 +230,8 @@ uint8_t sendSlave(uint8_t command, int16_t data)
 		  && I2C_write((uint8_t)(data & 0xFF))
 		  && I2C_write((uint8_t)((uint16_t)data >> 8));
 	}
+	if (!ok)
+		i2cError = (TWCR & (1 << TWINT)) ? TW_STATUS : 255;
 	I2C_stop();
 	return ok;
 }
@@ -255,7 +267,9 @@ void handleKey(char c)
 		} else {
 			LCD_cmd(DISPLAY_ON_CURSOR_OFF);
 			LCD_stringBox("MCU2 not found!", 0, 0, 16);
-			_delay_ms(800);
+			LCD_stringBox("Code:", 1, 0, 16);
+			LCD_intHere(i2cError, 1, 6);
+			_delay_ms(4000);
 			redraw();
 		}
 		return;
@@ -293,7 +307,18 @@ void handleEmergency(void)
 }
 ```
 
-### 5.3 MCU2: interrupt-driven receiver
+### 5.3 I2C error codes
+
+When a send fails, LCD1 shows `MCU2 not found!` and `Code: N` for 4 seconds. `N` is the raw TWI status:
+
+| Code | Meaning | Usual cause |
+|---|---|---|
+| 32 | address sent, not acknowledged | MCU2 not on the bus, wrong address, SCL/SDA not joined |
+| 48 | address accepted, data byte rejected | MCU2 not receiving properly |
+| 56 | arbitration lost | bus contention |
+| 255 | timed out | bus stuck low, or pull-ups missing |
+
+### 5.4 MCU2: interrupt-driven receiver
 
 The slave receives commands in the TWI interrupt so the main loop is free to run the control loop. An emergency frame stops the motor right there in the ISR and sets a latch that nothing but a reset can clear.
 
@@ -333,7 +358,7 @@ ISR(TWI_vect)
 }
 ```
 
-### 5.4 MCU2: encoder and control loop
+### 5.5 MCU2: encoder and control loop
 
 Quadrature decoding counts every edge on both channels (x4). With 24 pulses per revolution that is **96 counts per revolution**.
 
@@ -408,7 +433,7 @@ float pid_update(PID_t *p, float setpoint, float measured, float dt)
 }
 ```
 
-### 5.5 Tuning values (`Slave/src/slave.c`, `motor.h`)
+### 5.6 Tuning values (`Slave/src/slave.c`, `motor.h`)
 
 | Constant | Value | Meaning |
 |---|---|---|
@@ -449,10 +474,10 @@ _Update this table as you test._
 | LCD1 shows mode screen | done |
 | LCD2 shows idle screen | done |
 | Keypad entry on LCD1 | done |
-| I2C frame accepted by MCU2 | pending (`MCU2 not found!` on first try) |
-| Speed control to target | pending |
-| Position control, relative | pending |
-| Emergency stop and latch | pending |
+| I2C frame accepted by MCU2 (LCD2 changes) | done |
+| Speed control to target | not yet verified |
+| Position control, relative | not yet verified |
+| Emergency stop and latch | not yet verified |
 
 ---
 
@@ -460,7 +485,8 @@ _Update this table as you test._
 
 | Symptom | Check |
 |---|---|
-| `MCU2 not found!` on LCD1 | SCL/SDA reach both MCUs (red when idle), pull-ups to VCC, MCU2 running, address `0x20` |
+| Nets look connected but nothing arrives | terminals are `TESTPOINT` type; replace with DEFAULT terminals |
+| `MCU2 not found!` + `Code: N` on LCD1 | see the error-code table in 5.3 |
 | LCD blank | program file loaded, clock set to 8 MHz, RS/E reach the LCD (pin colours not grey) |
 | Keys do nothing | U3 DA reaches PB2; hold a key for about a second (slow debounce) |
 | Speed `Cur:` negative | set `ENC_SIGN` to -1 in `Slave/include/motor.h` and rebuild |

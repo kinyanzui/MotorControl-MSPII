@@ -76,7 +76,9 @@ void handleKey(char c)
 		} else {
 			LCD_cmd(DISPLAY_ON_CURSOR_OFF);
 			LCD_stringBox("MCU2 not found!", 0, 0, 16);
-			_delay_ms(800);
+			LCD_stringBox("Code:", 1, 0, 16);
+			LCD_intHere(i2cError, 1, 6);
+			_delay_ms(4000);
 			redraw();
 		}
 		return;
